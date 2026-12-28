@@ -28,6 +28,7 @@ import { mp3Duration } from './mp3.js'
 import { sanitizeForSpeech, splitSentences } from './text.js'
 import { LiveConfig } from './liveconfig.js'
 import { UtteranceQueue, type Utterance, type PendingResult } from './queue.js'
+import { PlaybackTracker } from './playback.js'
 import { ProviderRegistry, type SpeakOptions, type SpeakResult, type TtsProvider } from './providers.js'
 import { registerTools } from './tools.js'
 import { voicesFor } from './voices.js'
@@ -184,7 +185,11 @@ export function apply(ctx: Context, rawConfig: ConfigShape): void {
   const audioDir = initial.audioDir.trim() !== '' ? initial.audioDir.trim() : join(dshHome, 'dsh-tts', 'audio')
   const audio = new AudioStore({ dir: audioDir, keep: initial.audioKeep, log })
 
-  const queue = new UtteranceQueue(initial.queueSize)
+  const playback = new PlaybackTracker()
+  const queue = new UtteranceQueue(initial.queueSize, {
+    onPush: (utterance) => { playback.noteQueued(utterance.seq, utterance.createdAt) },
+    onDrop: (utterance) => { playback.noteDropped(utterance.seq) },
+  })
   const registry = new ProviderRegistry({ log })
   registry.register(edgeProvider(queue, config, audio))
   registry.register(volcProvider(queue, config, audio))
@@ -254,6 +259,7 @@ export function apply(ctx: Context, rawConfig: ConfigShape): void {
       if (options.sessionId !== undefined) result.utterance.sessionId = options.sessionId
       const durationMs = await durationOf(result.audioPath, result.utterance)
       if (durationMs !== undefined) result.durationMs = durationMs
+      if (durationMs !== undefined) playback.noteDuration(result.utterance.seq, durationMs)
     } else {
       for (const sentence of sentences) {
         const placeholder: Utterance = { seq: 0, text: sentence, source: options.source ?? 'agent', createdAt: Date.now() }
@@ -261,6 +267,7 @@ export function apply(ctx: Context, rawConfig: ConfigShape): void {
         if (options.sessionId !== undefined) piece.utterance.sessionId = options.sessionId
         const durationMs = await durationOf(piece.audioPath, piece.utterance)
         if (durationMs !== undefined) piece.durationMs = durationMs
+        if (durationMs !== undefined) playback.noteDuration(piece.utterance.seq, durationMs)
         if (result === undefined) result = piece
       }
     }
@@ -325,19 +332,35 @@ export function apply(ctx: Context, rawConfig: ConfigShape): void {
     return { text: result.text, elapsedMs: result.elapsedMs, provider: 'volc' }
   }
 
+  /**
+   * 立刻停止：清空待播队列 + 通知浏览器暂停当前音频。
+   * 返回新增的 stop epoch，供下游/诊断核对。
+   */
+  const stop = (): { cleared: number; epoch: number } => {
+    const count = queue.stats().length
+    const stopResult = playback.requestStop()
+    queue.clear()
+    return { cleared: count, epoch: stopResult.epoch }
+  }
+
   const api = {
     speak,
     synthesize,
     transcribe,
     pending: (since = 0): PendingResult => queue.pending(since),
     cursor: () => queue.cursor(),
-    clear: () => queue.clear(),
+    stop,
+    clear: stop,
+    playbackState: () => playback.snapshot(),
+    playbackHistory: (limit = 10) => playback.recent(limit),
     providers: () => registry.list(),
     voices: (provider?: string) => voicesFor(provider ?? config().provider),
     status: () => ({
       provider: config().provider,
       enabled: config().enabled,
       queue: queue.stats(),
+      playback: playback.snapshot(),
+      playbackEpoch: playback.currentEpoch(),
       providers: registry.list(),
       audio: audio.stats(),
       audioDir: audio.dir(),
@@ -611,6 +634,61 @@ export function apply(ctx: Context, rawConfig: ConfigShape): void {
             })
             return
           }
+          if (url.pathname === '/dsh-tts/api/playback') {
+            if (request.method === 'POST' && typeof request.on === 'function') {
+              let body = ''
+              request.on('data', (chunk: unknown) => { body += String(chunk) })
+              request.on('end', () => {
+                try {
+                  const parsed = JSON.parse(body) as Record<string, unknown>
+                  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                    response.statusCode = 400
+                    json({ ok: false, error: '播放回执必须是 JSON 对象' })
+                    return
+                  }
+                  const event = String(parsed.event ?? '')
+                  if (!['started', 'progress', 'ended', 'stopped', 'error'].includes(event)) {
+                    response.statusCode = 400
+                    json({ ok: false, error: '未知的播放事件：' + event })
+                    return
+                  }
+                  const receipt = {
+                    event: event as 'started' | 'progress' | 'ended' | 'stopped' | 'error',
+                    seq: Number(parsed.seq),
+                    ...(typeof parsed.playedMs === 'number' ? { playedMs: parsed.playedMs } : {}),
+                    ...(typeof parsed.currentMs === 'number' ? { currentMs: parsed.currentMs } : {}),
+                    ...(typeof parsed.durationMs === 'number' ? { durationMs: parsed.durationMs } : {}),
+                    ...(typeof parsed.epoch === 'number' ? { epoch: parsed.epoch } : {}),
+                    ...(typeof parsed.error === 'string' ? { error: parsed.error } : {}),
+                    ...(typeof parsed.reason === 'string' ? { reason: parsed.reason } : {}),
+                  }
+                  const result = playback.noteReceipt(receipt)
+                  if (url.searchParams.get('verbose') === '1') {
+                    probe('播放回执: ' + JSON.stringify({ event, seq: receipt.seq, playedMs: receipt.playedMs, accepted: result.accepted, reason: result.reason }))
+                  }
+                  json({ ok: true, accepted: result.accepted, reason: result.reason ?? null, playback: playback.snapshot() })
+                } catch (error) {
+                  response.statusCode = 400
+                  json({ ok: false, error: '解析播放回执失败：' + (error instanceof Error ? error.message : String(error)) })
+                }
+              })
+              return
+            }
+            json({ ...playback.snapshot(), recent: playback.recent(20) })
+            return
+          }
+          if (url.pathname === '/dsh-tts/api/control') {
+            json({
+              epoch: playback.currentEpoch(),
+              speaking: playback.snapshot().speaking,
+              currentSeq: playback.snapshot().currentSeq,
+            })
+            return
+          }
+          if (url.pathname === '/dsh-tts/api/stop') {
+            json({ ok: true, ...api.stop(), playback: playback.snapshot() })
+            return
+          }
           if (url.pathname === '/dsh-tts/api/test') {
             // 用当前引擎合成一句，返回音频地址（浏览器朗读则告诉前端自己念）
             const text = url.searchParams.get('text') ?? '你好，这是语音试听。'
@@ -631,9 +709,8 @@ export function apply(ctx: Context, rawConfig: ConfigShape): void {
           }
           if (url.pathname === '/dsh-tts/api/clear') {
             // 清空待播队列：模型连着说了太多，用户想立刻闭嘴
-            const cleared = queue.stats().length
-            queue.clear()
-            json({ cleared })
+            const result = api.stop()
+            json({ ...result, playback: playback.snapshot() })
             return
           }
           if (url.pathname === '/dsh-tts/api/voices') {

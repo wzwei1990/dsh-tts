@@ -1,5 +1,7 @@
 # dsh-tts
 
+兼容性：`engines.dsh` 同时支持 DSH 0.3.x 与 0.4.x（`^0.3.0-rc.1 || ^0.4.0-rc.1`）；已用 DSH 0.4.0-rc.1 的 `@deepseek-ai/cordis` 4.3 / `dsh-tools` 0.4 类型定义完成编译与测试。设置页的 Remote 优先使用 0.4 的 `remote:settings`（冒号服务键），旧版 `remote.settings`（点号键）保留回退。
+
 给 DeepSeek Harness 一个"会说话"的能力：**引擎可换**、**免费能用**、**能和 QQ 语音串起来**。
 
 ## 引擎
@@ -51,7 +53,7 @@ napcat_send_voice(text: "晚上好呀")
 |---|---|---|
 | `tts_speak` | dsh-tts | 把文字念出来（入队给浏览器播） |
 | `tts_status` | dsh-tts | 当前引擎、队列、音频缓存 |
-| `tts_clear` | dsh-tts | 清空待播队列 |
+| `tts_clear` | dsh-tts | 清空待播队列并停止当前播放（递增 stop epoch） |
 | `napcat_send_voice` | dsh-napcat | 合成并发送 QQ 语音 |
 
 ## 服务接口（给其他插件）
@@ -61,6 +63,9 @@ const tts = ctx.get('dshTts')
 await tts.speak('说一句', { source: 'live' })        // 入队 → 浏览器播
 const { path } = await tts.synthesize('说一句')      // 只要音频文件（QQ 语音等）
 tts.pending(since)                                   // { items, cursor }
+tts.stop()                                           // 清空队列 + 停止当前播放，返回 { cleared, epoch }
+tts.playbackState()                                  // 真实播放快照 { speaking, currentSeq, startedAt, endedAt, epoch, ... }
+tts.playbackHistory(limit?)                          // 最近若干条播放记录（queued/playing/ended/stopped/error）
 tts.status()
 ```
 
@@ -69,6 +74,16 @@ tts.status()
 ```ts
 { seq, text, source, audioUrl?, createdAt }
 ```
+
+### 真实播放回执（2026-12-28）
+
+服务端只负责入队，真正的声音在浏览器里。浏览器播放器会把每条 utterance 的真实生命周期回报到 `POST /dsh-tts/api/playback`：
+`started` → `ended` / `stopped` / `error`，并带 `playedMs`、`durationMs` 与 `epoch`。`playbackState()` 的 `speaking`
+从入队（含合成等待）一直保持到真实结束/停止，`endedAt` 是真实结束时间（不再用"字数 × 350ms + 固定尾音"估算）。
+
+`clear()` / `stop()` 会递增 `epoch`；客户端播放期间以 250ms 间隔轮询 `/dsh-tts/api/control`，发现 epoch 变化立即
+暂停当前 `<audio>` 并回报 `stopped + playedMs`；旧 epoch 的迟到回执被服务端丢弃，不会误停新回复。
+HTTP 查询：`GET /dsh-tts/api/playback`、`GET /dsh-tts/api/control`、`POST /dsh-tts/api/stop` 或 `GET /dsh-tts/api/clear`。
 
 ## 配置（设置页）
 

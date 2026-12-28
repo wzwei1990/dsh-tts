@@ -174,7 +174,9 @@
         try {
           const viaNamespace = ctx.remote && ctx.remote.settings
           if (viaNamespace && typeof viaNamespace.describe === 'function') return { settings: viaNamespace }
-          const viaService = typeof ctx.get === 'function' ? ctx.get('remote.settings') : undefined
+          const viaService = typeof ctx.get === 'function'
+            ? (ctx.get('remote:settings') || ctx.get('remote.settings'))
+            : undefined
           if (viaService && typeof viaService.describe === 'function') return { settings: viaService }
           return null
         } catch (error) {
@@ -194,6 +196,10 @@
         let cursor = 0
         let timer
         let busy = false
+        /** 最近一次从服务端读到的 stop 代次；stop/clear 会让它递增 */
+        let stopEpoch = 0
+        /** 当前正在播的 audio（停止时直接 pause） */
+        let currentAudio = null
         try {
           const stored = window.localStorage.getItem('dsh-tts:cursor')
           if (stored !== null) cursor = Number(stored) || 0
@@ -220,6 +226,36 @@
           }
         }
 
+        /** 把真实播放生命周期回执报给服务端（/dsh-tts/api/playback），供 dsh-windows 等消费方使用 */
+        const sendReceipt = (event, item, extra) => {
+          const seq = Number(item && item.seq)
+          if (!Number.isFinite(seq) || seq <= 0) return
+          try {
+            const body = JSON.stringify({ event, seq, epoch: stopEpoch, ...(extra || {}) })
+            const request = fetch('/dsh-tts/api/playback', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body,
+              keepalive: event === 'ended' || event === 'stopped' || event === 'error',
+            })
+            if (request && typeof request.catch === 'function') request.catch(() => {})
+          } catch { /* 回执失败不影响播放 */ }
+        }
+
+        /** 读服务端 stop 代次（播放期间 250ms 轮询一次，用来及时打断当前音频） */
+        const readControl = async () => {
+          try {
+            const response = await fetch('/dsh-tts/api/control', { cache: 'no-store' })
+            if (!response.ok) return null
+            const payload = await response.json()
+            if (typeof payload.epoch === 'number') {
+              stopEpoch = payload.epoch
+              return payload
+            }
+          } catch { /* 服务端不可达时忽略 */ }
+          return null
+        }
+
         /**
          * 播一条。返回 { ok, error } —— 不再把失败当成功，
          * 否则会出现"显示已播放但没声音"。
@@ -229,6 +265,7 @@
             resolve({ ok: false, error: '没有 audioUrl' })
             return
           }
+          const hasSeq = Number.isFinite(Number(item.seq)) && Number(item.seq) > 0
           let audio
           try {
             audio = new window.Audio(item.audioUrl)
@@ -237,10 +274,44 @@
             return
           }
           let settled = false
+          let stopTimer
+          let started = false
+          const playedMs = () => {
+            try {
+              const current = Number(audio.currentTime)
+              return Number.isFinite(current) && current > 0 ? Math.round(current * 1000) : 0
+            } catch { return 0 }
+          }
+          const durationMs = () => {
+            try {
+              const d = Number(audio.duration)
+              return Number.isFinite(d) && d > 0 ? Math.round(d * 1000) : undefined
+            } catch { return undefined }
+          }
           const finish = (result) => {
             if (settled) return
             settled = true
-            signalSpeaking(false, { url: item.audioUrl, ok: result.ok === true })
+            if (stopTimer !== undefined) { clearInterval(stopTimer); stopTimer = undefined }
+            if (currentAudio === audio) currentAudio = null
+            const played = playedMs()
+            const total = durationMs()
+            if (hasSeq) {
+              if (result.stopped === true) {
+                sendReceipt('stopped', item, { playedMs: played, ...(total === undefined ? {} : { durationMs: total }), reason: result.reason || 'stop' })
+              } else if (result.ok === true) {
+                sendReceipt('ended', item, { playedMs: played || total || 0, ...(total === undefined ? {} : { durationMs: total }) })
+              } else if (started || result.error !== undefined) {
+                sendReceipt('error', item, { playedMs: played, error: String(result.error || 'play failed') })
+              }
+            }
+            signalSpeaking(false, {
+              url: item.audioUrl,
+              seq: hasSeq ? item.seq : undefined,
+              ok: result.ok === true,
+              interrupted: result.stopped === true,
+              playedMs: played,
+              durationMs: total,
+            })
             resolve(result)
           }
           audio.onended = () => finish({ ok: true })
@@ -250,10 +321,36 @@
             finish({ ok: false, error: (map[code] || '音频加载失败') + '（code ' + String(code ?? '?') + '）' })
           }
           window.dispatchEvent(new CustomEvent('dsh-tts:speak', { detail: item }))
+          currentAudio = audio
+          const playEpoch = stopEpoch
+          // 播放期间短间隔查 stop 代次：服务端 clear/stop 后立刻暂停当前 audio 并回报已播毫秒数
+          if (hasSeq) {
+            stopTimer = setInterval(() => {
+              if (settled) return
+              void readControl().then((control) => {
+                if (settled || control === null) return
+                // 只要 epoch 和开始播放时不同，就说明服务端请求过停止/清空或重启。
+                if (control.epoch !== playEpoch) {
+                  try { audio.pause() } catch { /* 忽略 */ }
+                  finish({ ok: false, stopped: true, error: 'stopped', reason: control.epoch > playEpoch ? 'stop-requested' : 'server-restarted' })
+                }
+              })
+            }, 250)
+            stopTimer.unref?.()
+          }
           try {
             const played = audio.play()
             if (played && typeof played.then === 'function') {
-              played.then(() => { signalSpeaking(true, { url: item.audioUrl }) }).catch((error) => {
+              played.then(() => {
+                started = true
+                const total = durationMs()
+                if (hasSeq) sendReceipt('started', item, total === undefined ? {} : { durationMs: total })
+                signalSpeaking(true, {
+                  url: item.audioUrl,
+                  seq: hasSeq ? item.seq : undefined,
+                  ...(total === undefined ? {} : { durationMs: total }),
+                })
+              }).catch((error) => {
                 const name = error && error.name
                 const hint = name === 'NotAllowedError'
                   ? '浏览器要求先点一下页面才能播放（自动播放被拦）'
@@ -264,7 +361,7 @@
               })
             }
             // 兜底：长时间没有 ended 也当作播放过（避免队列卡住）
-            setTimeout(() => finish({ ok: true }), 60_000)
+            setTimeout(() => finish({ ok: false, error: '播放超时（60 秒未收到 ended）' }), 60_000)
           } catch (error) {
             finish({ ok: false, error: String(error && error.message ? error.message : error) })
           }
@@ -325,6 +422,8 @@
           if (busy) return
           busy = true
           try {
+            // 先同步 stop 代次：页面刚从后台恢复或服务端在上一轮之后 clear 过，避免继续播旧队列
+            await readControl()
             const response = await fetch('/dsh-tts/api/pending?since=' + String(cursor), { cache: 'no-store' })
             if (!response.ok) return
             const payload = await response.json()
@@ -354,8 +453,15 @@
                 saveCursor(item.seq)
                 continue
               }
+              // 每播一条前再核对一次 stop 代次（可能在上一句播完的间隙里用户喊了“退下”）
+              await readControl()
               const result = await playOne(item)
               report('play', { ok: result.ok, error: result.error ?? null, seq: item.seq })
+              if (result.stopped === true) {
+                // 服务端已 clear/stop，本批其余条目作废；游标推进到刚被中断的这条，下一轮只取之后的新内容
+                saveCursor(item.seq)
+                break
+              }
               if (!result.ok) {
                 console.warn('[dsh-tts] 播放失败: ' + result.error)
                 // 自动播放被拦：不推进 cursor，等用户第一次点页面再重试，

@@ -32,12 +32,19 @@ export interface PendingResult {
     /** 下次轮询带上它，就不会重复取 */
     cursor: number;
 }
+export interface QueueHooks {
+    /** 每入队一条触发（播放回执跟踪用） */
+    onPush?: (utterance: Utterance) => void;
+    /** 条目被裁剪/丢弃/清空、且不再会被播放时触发 */
+    onDrop?: (utterance: Utterance) => void;
+}
 export declare class UtteranceQueue {
     private readonly max;
+    private readonly hooks;
     private items;
     private seq;
     private dropped;
-    constructor(max: number);
+    constructor(max: number, hooks?: QueueHooks);
     push(input: Omit<Utterance, 'seq' | 'createdAt'>): Utterance;
     /**
      * 取 since 之后的所有条目（默认全量，用于首次同步）。

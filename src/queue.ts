@@ -35,24 +35,35 @@ export interface PendingResult {
   cursor: number
 }
 
+export interface QueueHooks {
+  /** 每入队一条触发（播放回执跟踪用） */
+  onPush?: (utterance: Utterance) => void
+  /** 条目被裁剪/丢弃/清空、且不再会被播放时触发 */
+  onDrop?: (utterance: Utterance) => void
+}
+
 export class UtteranceQueue {
   private readonly max: number
+  private readonly hooks: QueueHooks
   private items: Utterance[] = []
   private seq = 0
   private dropped = 0
 
-  constructor(max: number) {
+  constructor(max: number, hooks: QueueHooks = {}) {
     this.max = Math.max(1, max)
+    this.hooks = hooks
   }
 
   push(input: Omit<Utterance, 'seq' | 'createdAt'>): Utterance {
     this.seq += 1
     const utterance: Utterance = { ...input, seq: this.seq, createdAt: Date.now() }
     this.items.push(utterance)
+    this.hooks.onPush?.(utterance)
     // 队列满了丢最旧的（宁可少念一句，也不让内存涨）
     while (this.items.length > this.max) {
-      this.items.shift()
+      const dropped = this.items.shift()
       this.dropped += 1
+      if (dropped !== undefined) this.hooks.onDrop?.(dropped)
     }
     return utterance
   }
@@ -71,9 +82,14 @@ export class UtteranceQueue {
 
   /** 丢掉 seq <= upto 的条目（已被消费的） */
   trimThrough(upto: number): number {
-    const before = this.items.length
-    this.items = this.items.filter(item => item.seq > upto)
-    return before - this.items.length
+    const kept: Utterance[] = []
+    for (const item of this.items) {
+      if (item.seq > upto) kept.push(item)
+      else this.hooks.onDrop?.(item)
+    }
+    const removed = this.items.length - kept.length
+    this.items = kept
+    return removed
   }
 
   /** 当前游标（浏览器首次进来时用它对齐，避免把历史重新念一遍） */
@@ -87,19 +103,25 @@ export class UtteranceQueue {
 
   /** 丢掉满足条件的条目（例如切会话后旧会话还没播的句子）；返回丢了几条 */
   dropWhere(predicate: (utterance: Utterance) => boolean): number {
-    const before = this.items.length
-    this.items = this.items.filter((item) => !predicate(item))
-    const removed = before - this.items.length
+    const kept: Utterance[] = []
+    for (const item of this.items) {
+      if (predicate(item)) this.hooks.onDrop?.(item)
+      else kept.push(item)
+    }
+    const removed = this.items.length - kept.length
+    this.items = kept
     this.dropped += removed
     return removed
   }
 
   clear(): void {
+    for (const item of this.items) this.hooks.onDrop?.(item)
     this.items = []
   }
 
   /** 撤掉刚入队的那条（"只合成不入队"的场景用） */
   removeLast(): void {
-    this.items.pop()
+    const removed = this.items.pop()
+    if (removed !== undefined) this.hooks.onDrop?.(removed)
   }
 }
