@@ -1,6 +1,6 @@
 # dsh-tts
 
-兼容性：`engines.dsh` 同时支持 DSH 0.3.x 与 0.4.x（`^0.3.0-rc.1 || ^0.4.0-rc.1`）；已用 DSH 0.4.0-rc.1 的 `@deepseek-ai/cordis` 4.3 / `dsh-tools` 0.4 类型定义完成编译与测试。设置页的 Remote 优先使用 0.4 的 `remote:settings`（冒号服务键），旧版 `remote.settings`（点号键）保留回退。
+兼容性：`engines.dsh` 同时支持 DSH 0.3.x 与 0.4.x（`^0.3.0-rc.1 || ^0.4.0-rc.1`）；已用 DSH 0.4.0-rc.2 的 `@deepseek-ai/cordis` 4.3 / `dsh-tools` 0.4 类型定义完成编译与测试。设置页的 Remote 优先使用 0.4 的 `remote:settings`（冒号服务键），旧版 `remote.settings`（点号键）保留回退。
 
 给 DeepSeek Harness 一个"会说话"的能力：**引擎可换**、**免费能用**、**能和 QQ 语音串起来**。
 
